@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="bn">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Stranger Live Chat</title>
+  <style>
+    :root { --bg:#0b0f17; --card:#131a26; --line:#243044; --txt:#e8eef8; --mut:#90a0b8; --acc:#22c55e; --warn:#f59e0b; --err:#ef4444; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--txt); display:flex; justify-content:center; min-height:100vh; }
+    .app { width:100%; max-width:560px; display:flex; flex-direction:column; height:100vh; border-left:1px solid var(--line); border-right:1px solid var(--line); }
+    header { padding:14px 16px; border-bottom:1px solid var(--line); background:var(--card); display:flex; justify-content:space-between; align-items:center; gap:8px; }
+    .title { font-weight:700; font-size:15px; }
+    .sub { font-size:12px; color:var(--mut); }
+    .actions { display:flex; gap:8px; }
+    button { border:1px solid var(--line); background:#1b2536; color:var(--txt); padding:8px 12px; border-radius:10px; cursor:pointer; font-size:13px; }
+    button:hover { filter:brightness(1.12); }
+    .btn-next { background:var(--acc); color:#052e16; border:none; font-weight:700; }
+    .btn-warn { border-color:rgba(245,158,11,.45); color:#fcd34d; }
+    .btn-err { border-color:rgba(239,68,68,.45); color:#fca5a5; }
+    .chat { flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:10px; }
+    .sys { text-align:center; font-size:12px; color:var(--mut); background:rgba(255,255,255,.03); padding:8px 12px; border-radius:999px; align-self:center; }
+    .msg { max-width:78%; padding:10px 13px; border-radius:14px; font-size:14px; line-height:1.45; word-break:break-word; }
+    .me { align-self:flex-end; background:#1d4ed8; color:#fff; border-bottom-right-radius:4px; }
+    .them { align-self:flex-start; background:var(--card); border:1px solid var(--line); border-bottom-left-radius:4px; }
+    footer { padding:12px; border-top:1px solid var(--line); background:var(--card); display:flex; gap:8px; }
+    input { flex:1; background:#0b0f17; border:1px solid var(--line); color:var(--txt); padding:11px 13px; border-radius:10px; font-size:14px; outline:none; }
+    input:focus { border-color:var(--acc); }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div>
+        <div class="title">Random Stranger Chat</div>
+        <div class="sub" id="status">ID তৈরি হচ্ছে...</div>
+      </div>
+      <div class="actions">
+        <button class="btn-next" id="nextBtn">Next</button>
+        <button class="btn-warn" id="blockBtn" disabled>Block</button>
+        <button class="btn-err" id="reportBtn" disabled>Report</button>
+      </div>
+    </header>
+    <main class="chat" id="chat"></main>
+    <footer>
+      <input id="input" placeholder="মেসেজ লিখুন..." disabled />
+      <button id="sendBtn" disabled>Send</button>
+    </footer>
+  </div>
+
+  <script>
+    const DEVICE_KEY = "ts_device_uid_v1";
+    let uid = localStorage.getItem(DEVICE_KEY);
+    if (!uid) {
+      uid = "dev_" + crypto.randomUUID().slice(0, 12);
+      localStorage.setItem(DEVICE_KEY, uid);
+    }
+
+    let roomId = null;
+    let partnerUid = null;
+    let lastMsgId = 0;
+    let matchTimer = null;
+    let pollTimer = null;
+    let searching = false;
+
+    const statusEl = document.getElementById("status");
+    const chatEl = document.getElementById("chat");
+    const inputEl = document.getElementById("input");
+    const sendBtn = document.getElementById("sendBtn");
+    const blockBtn = document.getElementById("blockBtn");
+    const reportBtn = document.getElementById("reportBtn");
+
+    function addSys(text) {
+      const div = document.createElement("div");
+      div.className = "sys";
+      div.textContent = text;
+      chatEl.appendChild(div);
+      chatEl.scrollTop = chatEl.scrollHeight;
+    }
+
+    function addMsg(sender, text) {
+      const div = document.createElement("div");
+      div.className = "msg " + (sender === uid ? "me" : "them");
+      div.textContent = text;
+      chatEl.appendChild(div);
+      chatEl.scrollTop = chatEl.scrollHeight;
+    }
+
+    function setConnected(connected) {
+      inputEl.disabled = !connected;
+      sendBtn.disabled = !connected;
+      blockBtn.disabled = !connected;
+      reportBtn.disabled = !connected;
+    }
+
+    function clearTimers() {
+      if (matchTimer) clearInterval(matchTimer);
+      if (pollTimer) clearInterval(pollTimer);
+      matchTimer = null;
+      pollTimer = null;
+    }
+
+    async function findMatch() {
+      clearTimers();
+      roomId = null;
+      partnerUid = null;
+      lastMsgId = 0;
+      searching = true;
+      setConnected(false);
+      chatEl.innerHTML = "";
+      statusEl.textContent = "খালি ইউজার খোঁজা হচ্ছে...";
+      addSys("র‍্যান্ডম ইউজারের সাথে কানেক্ট করা হচ্ছে...");
+
+      const tick = async () => {
+        if (!searching) return;
+        const res = await fetch(`/api/room?action=match&uid=${encodeURIComponent(uid)}`);
+        const data = await res.json();
+        if (data.matched && data.room_id) {
+          searching = false;
+          clearInterval(matchTimer);
+          roomId = data.room_id;
+          partnerUid = data.partner_uid;
+          statusEl.textContent = `কানেক্টেড • Room ${roomId}`;
+          setConnected(true);
+          addSys("একজন অপরিচিত ইউজার যুক্ত হয়েছে। হাই বলুন!");
+          startPolling();
+        }
+      };
+
+      await tick();
+      if (searching) matchTimer = setInterval(tick, 2000);
+    }
+
+    function startPolling() {
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = setInterval(async () => {
+        if (!roomId) return;
+        const res = await fetch(`/api/room?action=msgs&room_id=${encodeURIComponent(roomId)}&after_id=${lastMsgId}`);
+        const data = await res.json();
+        if (!data.ok) return;
+
+        for (const m of (data.msgs || [])) {
+          if (m.id > lastMsgId) {
+            lastMsgId = m.id;
+            addMsg(m.sender, m.text);
+          }
+        }
+
+        if (data.room_status === "closed") {
+          clearInterval(pollTimer);
+          setConnected(false);
+          statusEl.textContent = "চ্যাট শেষ হয়েছে";
+          addSys("অন্য ইউজার চ্যাট ছেড়ে দিয়েছে। Next চাপুন।");
+          roomId = null;
+        }
+      }, 1500);
+    }
+
+    async function sendMsg() {
+      const text = inputEl.value.trim();
+      if (!text || !roomId) return;
+      inputEl.value = "";
+      const res = await fetch("/api/room", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "send", room_id: roomId, sender: uid, text })
+      });
+      const data = await res.json();
+      if (data.ok && data.msg && data.msg.id > lastMsgId) {
+        lastMsgId = data.msg.id;
+        addMsg(data.msg.sender, data.msg.text);
+      }
+    }
+
+    async function nextStranger() {
+      if (roomId) {
+        await fetch("/api/room", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "next", uid, room_id: roomId })
+        });
+      }
+      await findMatch();
+    }
+
+    async function blockPartner() {
+      if (!partnerUid) return;
+      await fetch("/api/room", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "block", uid, target_uid: partnerUid, room_id: roomId })
+      });
+      addSys("এই ইউজারকে ব্লক করা হয়েছে। আর ম্যাচ হবে না।");
+      await findMatch();
+    }
+
+    async function reportPartner() {
+      if (!partnerUid) return;
+      const reason = prompt("রিপোর্টের কারণ লিখুন (যেমন: spam, abuse):") || "abuse";
+      await fetch("/api/room", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "report", uid, target_uid: partnerUid, room_id: roomId, reason, block: true })
+      });
+      addSys("রিপোর্ট ও ব্লক সম্পন্ন হয়েছে। নতুন ইউজার খোঁজা হচ্ছে...");
+      await findMatch();
+    }
+
+    sendBtn.onclick = sendMsg;
+    inputEl.addEventListener("keydown", (e) => { if (e.key === "Enter") sendMsg(); });
+    document.getElementById("nextBtn").onclick = nextStranger;
+    blockBtn.onclick = blockPartner;
+    reportBtn.onclick = reportPartner;
+
+    window.addEventListener("beforeunload", () => {
+      if (uid) {
+        navigator.sendBeacon("/api/room", JSON.stringify({ action: "leave", uid, room_id: roomId }));
+      }
+    });
+
+    findMatch();
+  </script>
+</body>
+</html>
