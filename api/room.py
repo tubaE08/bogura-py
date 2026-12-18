@@ -3,11 +3,11 @@ import os
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler
-from urllib.parse import parse_qs, quote, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
-SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+SUPABASE_URL = (os.environ.get("SUPABASE_URL") or "").strip().rstrip("/")
+SUPABASE_KEY = (os.environ.get("SUPABASE_KEY") or "").strip()
 
 
 def sb(method, table, params=None, body=None, prefer=None):
@@ -20,15 +20,16 @@ def sb(method, table, params=None, body=None, prefer=None):
 
     headers = {
         "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
     }
+    if not SUPABASE_KEY.startswith("sb_secret_"):
+        headers["Authorization"] = f"Bearer {SUPABASE_KEY}"
     if prefer:
         headers["Prefer"] = prefer
 
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = Request(url, data=data, headers=headers, method=method)
-    with urlopen(req, timeout=12) as resp:
+    with urlopen(req, timeout=10) as resp:
         raw = resp.read().decode("utf-8")
         return json.loads(raw) if raw else None
 
@@ -50,13 +51,7 @@ def get_blocked_set(uid):
 
 def cleanup_user_room(uid, room_id=None, close_room=True, closed_by=None):
     if room_id and close_room:
-        sb(
-            "PATCH",
-            "ts_rooms",
-            {"room_id": f"eq.{room_id}"},
-            {"status": "closed", "closed_by": closed_by or uid},
-            prefer="return=minimal",
-        )
+        sb("PATCH", "ts_rooms", {"room_id": f"eq.{room_id}"}, {"status": "closed", "closed_by": closed_by or uid}, prefer="return=minimal")
         sb("DELETE", "ts_queue", {"room_id": f"eq.{room_id}"})
     sb("DELETE", "ts_queue", {"uid": f"eq.{uid}"})
 
@@ -82,7 +77,13 @@ class handler(BaseHTTPRequestHandler):
 
         try:
             if action == "health":
-                self._json(200, {"ok": True, "runtime": "python", "db": bool(SUPABASE_URL and SUPABASE_KEY)})
+                self._json(200, {
+                    "ok": True,
+                    "runtime": "python",
+                    "has_url": bool(SUPABASE_URL),
+                    "has_key": bool(SUPABASE_KEY),
+                    "key_type": "secret" if SUPABASE_KEY.startswith("sb_secret_") else "other",
+                })
                 return
 
             if action == "match":
@@ -90,11 +91,9 @@ class handler(BaseHTTPRequestHandler):
                 if not uid:
                     return self._json(400, {"ok": False, "error": "missing uid"})
 
-                # Delete stale waiting entries older than 90s
                 stale_cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 90))
                 sb("DELETE", "ts_queue", {"status": "eq.waiting", "updated_at": f"lt.{stale_cutoff}"})
 
-                # Check if already matched in an active room
                 mine = sb("GET", "ts_queue", {"select": "*", "uid": f"eq.{uid}", "limit": "1"}) or []
                 if mine and mine[0].get("status") == "matched" and mine[0].get("room_id"):
                     room_id = mine[0]["room_id"]
@@ -116,8 +115,6 @@ class handler(BaseHTTPRequestHandler):
                 if partner_row:
                     partner_uid = partner_row["uid"]
                     room_id = f"r_{uuid.uuid4().hex[:10]}"
-
-                    # Try atomic claim on waiting row
                     claimed = sb(
                         "PATCH",
                         "ts_queue",
@@ -125,29 +122,12 @@ class handler(BaseHTTPRequestHandler):
                         {"status": "matched", "room_id": room_id, "partner_uid": uid, "updated_at": now_iso()},
                         prefer="return=representation",
                     ) or []
-
                     if claimed:
-                        sb(
-                            "POST",
-                            "ts_rooms",
-                            body={"room_id": room_id, "user_a": partner_uid, "user_b": uid, "status": "active"},
-                            prefer="return=minimal",
-                        )
-                        sb(
-                            "POST",
-                            "ts_queue",
-                            body={"uid": uid, "status": "matched", "room_id": room_id, "partner_uid": partner_uid, "updated_at": now_iso()},
-                            prefer="resolution=merge-duplicates,return=minimal",
-                        )
+                        sb("POST", "ts_rooms", body={"room_id": room_id, "user_a": partner_uid, "user_b": uid, "status": "active"}, prefer="return=minimal")
+                        sb("POST", "ts_queue", body={"uid": uid, "status": "matched", "room_id": room_id, "partner_uid": partner_uid, "updated_at": now_iso()}, prefer="resolution=merge-duplicates,return=minimal")
                         return self._json(200, {"ok": True, "matched": True, "room_id": room_id, "partner_uid": partner_uid})
 
-                # Put current user in waiting queue
-                sb(
-                    "POST",
-                    "ts_queue",
-                    body={"uid": uid, "status": "waiting", "room_id": None, "partner_uid": None, "updated_at": now_iso()},
-                    prefer="resolution=merge-duplicates,return=minimal",
-                )
+                sb("POST", "ts_queue", body={"uid": uid, "status": "waiting", "room_id": None, "partner_uid": None, "updated_at": now_iso()}, prefer="resolution=merge-duplicates,return=minimal")
                 return self._json(200, {"ok": True, "matched": False, "status": "waiting"})
 
             if action == "msgs":
@@ -183,20 +163,13 @@ class handler(BaseHTTPRequestHandler):
                 text = (data.get("text") or "").strip()
                 if not room_id or not sender or not text:
                     return self._json(400, {"ok": False, "error": "missing fields"})
-
                 rooms = sb("GET", "ts_rooms", {"select": "status", "room_id": f"eq.{room_id}", "limit": "1"}) or []
                 if not rooms or rooms[0].get("status") != "active":
                     return self._json(409, {"ok": False, "error": "room_closed"})
-
-                rows = sb(
-                    "POST",
-                    "ts_msgs",
-                    body={"room_id": room_id, "sender": sender, "text": text[:1000]},
-                    prefer="return=representation",
-                ) or []
+                rows = sb("POST", "ts_msgs", body={"room_id": room_id, "sender": sender, "text": text[:1000]}, prefer="return=representation") or []
                 return self._json(200, {"ok": True, "msg": rows[0] if rows else None})
 
-            if action == "next" or action == "leave":
+            if action in ("next", "leave"):
                 uid = (data.get("uid") or "").strip()
                 room_id = (data.get("room_id") or "").strip()
                 if uid:
@@ -209,13 +182,7 @@ class handler(BaseHTTPRequestHandler):
                 room_id = (data.get("room_id") or "").strip()
                 if not uid or not target_uid:
                     return self._json(400, {"ok": False, "error": "missing uid/target_uid"})
-
-                sb(
-                    "POST",
-                    "ts_blocks",
-                    body={"blocker_uid": uid, "blocked_uid": target_uid},
-                    prefer="resolution=ignore-duplicates,return=minimal",
-                )
+                sb("POST", "ts_blocks", body={"blocker_uid": uid, "blocked_uid": target_uid}, prefer="resolution=ignore-duplicates,return=minimal")
                 cleanup_user_room(uid, room_id or None, close_room=True, closed_by=uid)
                 return self._json(200, {"ok": True, "blocked": True})
 
@@ -227,20 +194,9 @@ class handler(BaseHTTPRequestHandler):
                 also_block = bool(data.get("block", True))
                 if not uid or not target_uid:
                     return self._json(400, {"ok": False, "error": "missing uid/target_uid"})
-
-                sb(
-                    "POST",
-                    "ts_reports",
-                    body={"reporter_uid": uid, "reported_uid": target_uid, "room_id": room_id or None, "reason": reason},
-                    prefer="return=minimal",
-                )
+                sb("POST", "ts_reports", body={"reporter_uid": uid, "reported_uid": target_uid, "room_id": room_id or None, "reason": reason}, prefer="return=minimal")
                 if also_block:
-                    sb(
-                        "POST",
-                        "ts_blocks",
-                        body={"blocker_uid": uid, "blocked_uid": target_uid},
-                        prefer="resolution=ignore-duplicates,return=minimal",
-                    )
+                    sb("POST", "ts_blocks", body={"blocker_uid": uid, "blocked_uid": target_uid}, prefer="resolution=ignore-duplicates,return=minimal")
                 cleanup_user_room(uid, room_id or None, close_room=True, closed_by=uid)
                 return self._json(200, {"ok": True, "reported": True, "blocked": also_block})
 
